@@ -2,15 +2,17 @@
 
 ## Архитектура
 
-Путь запроса:
+Путь запроса
 
 ```text
-HTTP → usecase → repository → PostgreSQL
-          ↓
-        domain
+HTTP / gRPC / Kafka consumer → usecase → repository → PostgreSQL
+                                  ↓
+                                domain
 ```
 
 - `internal/http` - разбирает запросы, вызывает сценарии и переводит ошибки в HTTP-ответы.
+- `internal/grpc` — преобразует protobuf-сообщения и вызывает те же сценарии, что и HTTP.
+- `internal/consumer/tripcommands` — разбирает команды Kafka и отправляет необработанные сообщения в DLQ.
 - `internal/usecase` - сценарии создания, получения и завершения поездки; управляет транзакциями.
 - `internal/domain/trip` - модель поездки, валидация, переходы статусов и бизнес-ошибки. Не зависит от HTTP и БД.
 - `internal/model` - общие имена доменных типов для обмена между слоями.
@@ -32,7 +34,66 @@ HTTP → usecase → repository → PostgreSQL
 
 Скриншоты из Grafana и Jaeger находятся в [screenshots/](screenshots/).
 
-## Опрос устаревших поездок  
+## gRPC API
+
+| Метод | Назначение |
+| --- | --- |
+| `CreateTrip` | Создать поездку |
+| `GetTrip` | Получить поездку по ID |
+| `FinishTrip` | Завершить поездку |
+| `AddPosition` | Сохранить координату поездки |
+| `ListPositions` | Получить координаты поездки с фильтрацией по времени и лимитом |
+
+| Ошибка | gRPC | HTTP |
+| --- | --- | --- |
+| Ошибка валидации | `INVALID_ARGUMENT` | `400` |
+| `ErrTripNotFound` | `NOT_FOUND` | `404` |
+| `ErrTripCompleted` | `FAILED_PRECONDITION` | `409` |
+| `ErrDriverBusy` | `ALREADY_EXISTS` | `409` |
+| Прочие ошибки | `INTERNAL` | `500` |
+
+```bash
+grpcurl -plaintext localhost:9091 list
+grpcurl -plaintext -d '{"service":"tripgo.trip.v1.TripService"}' \
+  localhost:9091 grpc.health.v1.Health/Check
+```
+
+## События и команды Kafka
+
+Топики создаёт `tripgoctl`
+
+| Топик | Назначение и формат | Ключ | Заголовки |
+| --- | --- | --- | --- |
+| `trip.events.v1` | Сервис публикует JSON `TripCompletedEvent` для внешних потребителей | `trip_id` | `event_type=trip.completed`, `event_id` (тот же UUID, что в JSON), `content-type=application/json`, `traceparent` |
+| `trip.commands.v1` | Сервис читает JSON `CreateTripCommand` в группе `trip-service` | `driver_id` | `content-type=application/json`. При наличии `traceparent` сервис продолжает трейс |
+| `trip.commands.v1.dlq` | Сервис сохраняет исходное тело необработанной команды, включая невалидный JSON | Исходный ключ | Исходные заголовки и `dlq.reason`, `dlq.error`, `dlq.original_topic`, `dlq.original_partition`, `dlq.original_offset`, `dlq.occurred_at` |
+
+Ключ `driver_id` направляет команды для одного водителя в одну партицию.
+Сервис обрабатывает сообщения внутри партиции по порядку, а разные партиции
+обрабатывает параллельно с ограничением `CONSUMER_WORKERS`.
+
+### Обработка команд и DLQ
+
+1. Валидная команда создаёт поездку и сохраняет `command_id` в `processed_commands`
+   в одной транзакции
+2. При повторной доставке сохранённый `command_id` даёт результат `duplicate`
+3. Ошибка разбора, валидации или создания поездки отправляет сообщение в DLQ.
+   После подтверждения записи в DLQ consumer коммитит оффсет и обрабатывает
+   следующие сообщения. `dlq.reason` содержит `invalid_message`, `validation`,
+   `driver_busy` или `processing_error`, а `dlq.error` — текст ошибки.
+4. Если публикация в DLQ или коммит оффсета завершились ошибкой, consumer может
+   прочитать сообщение повторно. При сбое между записью в DLQ и коммитом оффсета
+   запись в DLQ может продублироваться.
+
+### Где может потеряться событие завершения поездки
+
+Сервис публикует `trip.completed` после коммита транзакции PostgreSQL. Если
+процесс упадёт между коммитом и публикацией или брокер окажется недоступен до
+истечения таймаута, поездка останется завершённой, а событие может не попасть в
+топик
+
+## Опрос устаревших поездок
+
 ```text
 Сканер → очередь → пул воркеров → Push Service
 ```  
@@ -46,8 +107,8 @@ HTTP → usecase → repository → PostgreSQL
 | `POSITION_STALE_AFTER` | `60s` | Порог устаревания координаты или начала поездки |
 | `POSITION_WORKERS` | `4` | Количество воркеров |
 | `POSITION_QUEUE_SIZE` | `100` | Ёмкость очереди |
-| `PUSH_HTTP_URL` | Из `.env`, который создаёт `tripgoctl` | Базовый URL Push Service |
-| `PUSH_REQUEST_TIMEOUT` | `1s` | Таймаут HTTP-вызова Push Service |
+| `PUSH_GRPC_ADDR` | Из `.env`, который создаёт `tripgoctl` | Адрес gRPC-сервера Push Service |
+| `PUSH_REQUEST_TIMEOUT` | `1s` | Таймаут вызова `SendPush` |
 | `DATABASE_QUERY_TIMEOUT` | Задаётся в `.env` | Таймаут запроса к PostgreSQL |
 | `SHUTDOWN_TIMEOUT` | Задаётся в `.env` | Общий бюджет остановки сервиса |  
 
@@ -63,23 +124,32 @@ tripgoctl connect
 `.env.example` содержит пример переменных; значения подключения к БД нужно
 подставить из своего окружения. Сгенерированный `.env` заменять примером не нужно.
 
-Миграции:  
+Для запуска на хосте примените миграции из `.env`, включая `005` с таблицей
+`processed_commands`, и запустите сервис.
 
 ```bash
 make migrate-up
 make migrate-status
-make migrate-down
+make run
 ```
 
-Запуск сервера через Docker: 
+Для Docker Compose сначала поднимите окружение лабораторной работы 4 через
+`tripgoctl`. Compose подключает приложение к сети `kind` и применяет миграции
+к отдельной PostgreSQL в сервисе `postgres`.
 
 ```bash
-export POSTGRES_PASSWORD=password
+export POSTGRES_PASSWORD='<пароль для PostgreSQL в Compose>'
 docker compose up --build -d
 curl -f http://localhost:8080/ready
 ```
 
-Остановка: 
+В Compose Kafka-клиент подключается к Redpanda по
+`tripgo-local-control-plane:30402`. Тот же адрес используется, когда брокер
+возвращает `localhost:24092` в Kafka-метаданных. Для другого брокера задайте
+`DOCKER_BROKER_BROKERS` и оставьте `DOCKER_BROKER_DIAL_OVERRIDE` пустой, если
+адреса из метаданных доступны из контейнера.
+
+Остановка Compose
 
 ```bash
 docker compose down
@@ -97,6 +167,16 @@ make lint
 ## Список env-переменных  
 
 - HTTP_PORT - порт хоста для публикации сервера через Docker Compose  
+- `GRPC_ADDR` — адрес gRPC-сервера при запуске на хосте, по умолчанию `:9091`
+- `GRPC_PORT` — порт хоста для gRPC в Docker Compose, по умолчанию `9091`
+- `DOCKER_PUSH_GRPC_ADDR` — адрес Push Service для Compose, по умолчанию `tripgo-local-control-plane:30409`
+- `BROKER_BROKERS` — адреса Kafka через запятую для запуска на хосте, задаются в `.env`
+- `DOCKER_BROKER_BROKERS` — начальные адреса Kafka для Compose, по умолчанию `tripgo-local-control-plane:30402`
+- `BROKER_DIAL_OVERRIDE` — необязательная подмена одного адреса Kafka в формате `исходный:порт=доступный:порт`. В Compose задаётся через `DOCKER_BROKER_DIAL_OVERRIDE`
+- `BROKER_REQUEST_TIMEOUT` — таймаут публикации и запросов consumer к брокеру, по умолчанию `3s`
+- `TRIP_EVENTS_TOPIC`, `TRIP_COMMANDS_TOPIC`, `TRIP_COMMANDS_DLQ_TOPIC` — имена топиков
+- `CONSUMER_GROUP` — группа обработки команд, по умолчанию `trip-service`
+- `CONSUMER_WORKERS` — максимум параллельно обрабатываемых партиций, по умолчанию `4`
 - LOG_LEVEL - уровень подробности логов  
 - SHUTDOWN_TIMEOUT - время ожидания сервера после получения сигнала на остановку
 - DATABASE_URL - строка подключения к бд
