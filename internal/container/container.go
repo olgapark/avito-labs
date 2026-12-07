@@ -12,15 +12,29 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/twmb/franz-go/pkg/kgo"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/metric/noop"
+	"go.opentelemetry.io/otel/propagation"
+	"google.golang.org/grpc"
+	grpchealth "google.golang.org/grpc/health"
+	healthv1 "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/reflection"
 
 	"github.com/olgapark/avito-labs/internal/config"
+	"github.com/olgapark/avito-labs/internal/consumer/tripcommands"
 	"github.com/olgapark/avito-labs/internal/gateway/push"
+	tripv1 "github.com/olgapark/avito-labs/internal/generated/trip/v1"
+	"github.com/olgapark/avito-labs/internal/grpc/interceptor"
+	tripgrpc "github.com/olgapark/avito-labs/internal/grpc/trip"
 	"github.com/olgapark/avito-labs/internal/http/health"
 	"github.com/olgapark/avito-labs/internal/http/middleware"
 	createhandler "github.com/olgapark/avito-labs/internal/http/trip/create"
 	finishhandler "github.com/olgapark/avito-labs/internal/http/trip/finish"
 	gethandler "github.com/olgapark/avito-labs/internal/http/trip/get"
 	positionhandler "github.com/olgapark/avito-labs/internal/http/trip/positions"
+	"github.com/olgapark/avito-labs/internal/infra/kafka"
 	"github.com/olgapark/avito-labs/internal/infra/postgres"
 	"github.com/olgapark/avito-labs/internal/infra/postgres/transaction"
 	"github.com/olgapark/avito-labs/internal/infra/telemetry"
@@ -33,12 +47,18 @@ import (
 )
 
 type Container struct {
-	Server    *http.Server
-	Logger    logger
-	pool      *pgxpool.Pool
-	telemetry *telemetry.Providers
-	positions *positions.Pool
-	push      *push.Client
+	Server       *http.Server
+	GRPC         *grpc.Server
+	grpcHealth   *grpchealth.Server
+	Logger       logger
+	pool         *pgxpool.Pool
+	telemetry    *telemetry.Providers
+	positions    *positions.Pool
+	push         *push.Client
+	broker       *kgo.Client
+	lag          metric.Registration
+	stopConsumer context.CancelFunc
+	consumerDone chan struct{}
 }
 
 func New(ctx context.Context, cfg *config.Config) (_ *Container, resultErr error) {
@@ -47,7 +67,7 @@ func New(ctx context.Context, cfg *config.Config) (_ *Container, resultErr error
 		return nil, fmt.Errorf("parse log level: %w", err)
 	}
 	logger := telemetry.NewLogger(os.Stdout, level, cfg.OTELServiceName)
-	providers, err := telemetry.New(ctx, cfg, "lab3")
+	providers, err := telemetry.New(ctx, cfg, "lab4")
 	if err != nil {
 		return nil, err
 	}
@@ -91,7 +111,42 @@ func New(ctx context.Context, cfg *config.Config) (_ *Container, resultErr error
 	if err != nil {
 		return nil, err
 	}
-	pushClient := push.New(cfg.PushHTTPURL, cfg.PushRequestTimeout, providers.Traces)
+	pushClient, err := push.New(cfg.PushGRPCAddr, cfg.PushRequestTimeout, providers.Traces, meter)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if resultErr != nil {
+			resultErr = errors.Join(resultErr, pushClient.Close())
+		}
+	}()
+	var brokerOptions []kgo.Opt
+	if cfg.BrokerDialFrom != "" {
+		brokerOptions = append(brokerOptions, kafka.DialOverride(cfg.BrokerDialFrom, cfg.BrokerDialTo))
+	}
+	producerOptions := []kgo.Opt{
+		kgo.SeedBrokers(cfg.BrokerBrokers...),
+		kgo.RecordDeliveryTimeout(cfg.BrokerRequestTimeout),
+		kgo.ProduceRequestTimeout(cfg.BrokerRequestTimeout),
+	}
+	broker, err := kgo.NewClient(append(producerOptions, brokerOptions...)...)
+	if err != nil {
+		return nil, fmt.Errorf("create Kafka producer: %w", err)
+	}
+	defer func() {
+		if resultErr != nil {
+			broker.Close()
+		}
+	}()
+	kafkaTracer := providers.Traces.Tracer("trip-service/kafka")
+	producer, err := kafka.NewProducer(broker, cfg.BrokerRequestTimeout, kafkaTracer, meter)
+	if err != nil {
+		return nil, err
+	}
+	events, err := kafka.NewEvents(producer, cfg.TripEventsTopic, logger, meter)
+	if err != nil {
+		return nil, err
+	}
 	positionPool := positions.New(positions.Config{
 		StaleAfter: cfg.PositionStaleAfter, PushTimeout: cfg.PushRequestTimeout,
 		Workers: cfg.PositionWorkers, QueueSize: cfg.PositionQueueSize,
@@ -101,8 +156,9 @@ func New(ctx context.Context, cfg *config.Config) (_ *Container, resultErr error
 	}
 	createTrip := create.New(repo, tx, logger, metrics, time.Now, uuid.New)
 	getTrip := get.New(repo)
-	finishTrip := finish.New(repo, tx, logger, metrics, time.Now)
-	tripPositions := positionhandler.New(positionusecase.New(repo, tx, positionPool, positionMetrics, time.Now))
+	finishTrip := finish.PublishOnFinish(finish.New(repo, tx, logger, metrics, time.Now), events)
+	positionsUC := positionusecase.New(repo, tx, positionPool, positionMetrics, time.Now)
+	tripPositions := positionhandler.New(positionsUC)
 	healthHandler := health.New(pool, cfg.DatabaseQueryTimeout)
 	router := chi.NewRouter()
 	router.Post("/api/v1/trips", createhandler.New(createTrip).ServeHTTP)
@@ -124,27 +180,84 @@ func New(ctx context.Context, cfg *config.Config) (_ *Container, resultErr error
 		ReadTimeout: cfg.HTTPReadTimeout, ReadHeaderTimeout: cfg.HTTPReadHeaderTimeout,
 		WriteTimeout: cfg.HTTPWriteTimeout, IdleTimeout: cfg.HTTPIdleTimeout,
 	}
+	grpcMiddleware, err := interceptor.New(logger, meter)
+	if err != nil {
+		return nil, err
+	}
+	grpcServer := grpc.NewServer(
+		grpc.ChainUnaryInterceptor(grpcMiddleware.Metrics, grpcMiddleware.Logging, grpcMiddleware.Recover),
+		grpc.StatsHandler(otelgrpc.NewServerHandler(
+			otelgrpc.WithTracerProvider(providers.Traces), otelgrpc.WithPropagators(propagation.TraceContext{}),
+			otelgrpc.WithMeterProvider(noop.NewMeterProvider()),
+		)),
+	)
+	tripv1.RegisterTripServiceServer(grpcServer, tripgrpc.New(createTrip, getTrip, finishTrip, positionsUC))
+	grpcHealth := grpchealth.NewServer()
+	grpcHealth.SetServingStatus(tripv1.TripService_ServiceDesc.ServiceName, healthv1.HealthCheckResponse_SERVING)
+	healthv1.RegisterHealthServer(grpcServer, grpcHealth)
+	reflection.Register(grpcServer)
+
+	handlerCommands, err := tripcommands.New(create.NewCommand(createTrip, repo), producer, cfg.TripCommandsDLQTopic, logger, meter)
+	if err != nil {
+		return nil, err
+	}
+	lag, err := kafka.ObserveLag(meter, broker, cfg.ConsumerGroup, cfg.TripCommandsTopic, cfg.BrokerRequestTimeout)
+	if err != nil {
+		return nil, err
+	}
+	consumer, err := kafka.NewConsumer(cfg.BrokerBrokers, cfg.ConsumerGroup, cfg.TripCommandsTopic,
+		cfg.BrokerRequestTimeout, cfg.ConsumerWorkers, handlerCommands, logger, kafkaTracer, brokerOptions...)
+	if err != nil {
+		return nil, errors.Join(err, lag.Unregister())
+	}
+	consumerCtx, stopConsumer := context.WithCancel(context.WithoutCancel(ctx))
+	consumerDone := make(chan struct{})
+	go func() {
+		defer close(consumerDone)
+		consumer.Run(consumerCtx)
+	}()
+
 	positionPool.Start(context.WithoutCancel(ctx), positions.NewTicker(cfg.PositionCheckInterval))
 	return &Container{
-		Server: server, Logger: logger, pool: pool, telemetry: providers, positions: positionPool, push: pushClient,
+		Server: server, GRPC: grpcServer, grpcHealth: grpcHealth, Logger: logger,
+		pool: pool, telemetry: providers, positions: positionPool, push: pushClient,
+		broker: broker, lag: lag, stopConsumer: stopConsumer, consumerDone: consumerDone,
 	}, nil
 }
 
 func (c *Container) Shutdown(ctx context.Context) error {
+	c.grpcHealth.Shutdown()
+	grpcDone := make(chan struct{})
+	go func() {
+		c.GRPC.GracefulStop()
+		close(grpcDone)
+	}()
+
 	serverErr := c.Server.Shutdown(ctx)
 	if serverErr != nil {
 		serverErr = errors.Join(serverErr, c.Server.Close())
 	}
-	if err := c.positions.Shutdown(ctx); err != nil {
+	select {
+	case <-grpcDone:
+	case <-ctx.Done():
+		c.GRPC.Stop()
+		serverErr = errors.Join(serverErr, ctx.Err())
+	}
+
+	c.stopConsumer()
+	workerErr := c.positions.Shutdown(ctx)
+	select {
+	case <-c.consumerDone:
+	case <-ctx.Done():
+	}
+	if err := errors.Join(workerErr, ctx.Err()); err != nil {
 		return errors.Join(serverErr, err)
 	}
-	if err := ctx.Err(); err != nil {
-		return errors.Join(serverErr, err)
-	}
-	c.push.Close()
+	clientErr := errors.Join(c.push.Close(), c.lag.Unregister())
+	c.broker.Close()
 	if err := c.telemetry.Shutdown(ctx); err != nil {
 		c.Logger.WarnContext(ctx, "telemetry shutdown failed", "error", err)
 	}
 	c.pool.Close()
-	return serverErr
+	return errors.Join(serverErr, clientErr)
 }

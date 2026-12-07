@@ -16,6 +16,6 @@ USER 1000:1000
 COPY --from=builder --chmod=+x /build/bin/tripgo /tripgo
 
 ENV HTTP_PORT='8080'
-EXPOSE 8080
+EXPOSE 8080 9091
 
 ENTRYPOINT ["/tripgo"]
