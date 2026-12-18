@@ -126,6 +126,7 @@ func New(ctx context.Context, cfg *config.Config) (_ *Container, resultErr error
 	}
 	producerOptions := []kgo.Opt{
 		kgo.SeedBrokers(cfg.BrokerBrokers...),
+		kgo.AllowIdempotentProduceCancellation(),
 		kgo.RecordDeliveryTimeout(cfg.BrokerRequestTimeout),
 		kgo.ProduceRequestTimeout(cfg.BrokerRequestTimeout),
 	}
