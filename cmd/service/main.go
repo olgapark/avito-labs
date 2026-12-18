@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
+
+	"google.golang.org/grpc"
 
 	"github.com/olgapark/avito-labs/internal/config"
 	"github.com/olgapark/avito-labs/internal/container"
@@ -27,18 +30,25 @@ func run() error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	listen := net.ListenConfig{}
+	grpcListener, err := listen.Listen(ctx, "tcp", cfg.GRPCAddr)
+	if err != nil {
+		return fmt.Errorf("listen gRPC: %w", err)
+	}
+	defer func() { _ = grpcListener.Close() }()
 	app, err := container.New(ctx, cfg)
 	if err != nil {
 		return err
 	}
-	serverErrors := make(chan error, 1)
+	serverErrors := make(chan error, 2)
 	go func() { serverErrors <- app.Server.ListenAndServe() }()
-	app.Logger.InfoContext(ctx, "service started", "addr", cfg.HTTPAddr)
+	go func() { serverErrors <- app.GRPC.Serve(grpcListener) }()
+	app.Logger.InfoContext(ctx, "service started", "http_addr", cfg.HTTPAddr, "grpc_addr", cfg.GRPCAddr)
 	select {
 	case <-ctx.Done():
 		stop()
 	case err = <-serverErrors:
-		if errors.Is(err, http.ErrServerClosed) {
+		if errors.Is(err, http.ErrServerClosed) || errors.Is(err, grpc.ErrServerStopped) {
 			err = nil
 		}
 	}

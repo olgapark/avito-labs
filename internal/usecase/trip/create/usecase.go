@@ -30,18 +30,26 @@ func (u *Usecase) Execute(ctx context.Context, input model.CreateTrip) (model.Tr
 		return model.Trip{}, fmt.Errorf("create trip: %w", err)
 	}
 	err = u.tx.Do(ctx, func(ctx context.Context) error {
-		if err := u.repo.Save(ctx, created); err != nil {
-			return fmt.Errorf("save trip: %w", err)
-		}
-		if err := u.repo.AddHistory(ctx, created, nil); err != nil {
-			return fmt.Errorf("save initial status: %w", err)
-		}
-		return nil
+		return u.save(ctx, created)
 	})
 	if err != nil {
 		return model.Trip{}, fmt.Errorf("create trip transaction: %w", err)
 	}
+	u.recordCreated(ctx, created)
+	return created, nil
+}
+
+func (u *Usecase) save(ctx context.Context, created model.Trip) error {
+	if err := u.repo.Save(ctx, created); err != nil {
+		return fmt.Errorf("save trip: %w", err)
+	}
+	if err := u.repo.AddHistory(ctx, created, nil); err != nil {
+		return fmt.Errorf("save initial status: %w", err)
+	}
+	return nil
+}
+
+func (u *Usecase) recordCreated(ctx context.Context, created model.Trip) {
 	u.metrics.Created(ctx)
 	u.logger.InfoContext(ctx, "trip created", "trip_id", created.ID)
-	return created, nil
 }

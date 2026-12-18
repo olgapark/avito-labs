@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -30,8 +31,18 @@ type Config struct {
 	PositionStaleAfter      time.Duration
 	PositionWorkers         int
 	PositionQueueSize       int
-	PushHTTPURL             *url.URL
+	GRPCAddr                string
+	PushGRPCAddr            string
 	PushRequestTimeout      time.Duration
+	BrokerBrokers           []string
+	BrokerDialFrom          string
+	BrokerDialTo            string
+	BrokerRequestTimeout    time.Duration
+	TripEventsTopic         string
+	TripCommandsTopic       string
+	TripCommandsDLQTopic    string
+	ConsumerGroup           string
+	ConsumerWorkers         int
 }
 
 func Load() (*Config, error) {
@@ -72,6 +83,7 @@ func Load() (*Config, error) {
 		{"POSITION_CHECK_INTERVAL", 30 * time.Second, &cfg.PositionCheckInterval},
 		{"POSITION_STALE_AFTER", time.Minute, &cfg.PositionStaleAfter},
 		{"PUSH_REQUEST_TIMEOUT", time.Second, &cfg.PushRequestTimeout},
+		{"BROKER_REQUEST_TIMEOUT", 3 * time.Second, &cfg.BrokerRequestTimeout},
 	} {
 		value, err := durationEnv(variable.name, variable.fallback)
 		if err != nil {
@@ -90,13 +102,19 @@ func Load() (*Config, error) {
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
-	if err := cfg.loadPositions(); err != nil {
+	if err := cfg.loadWorkers(); err != nil {
+		return nil, err
+	}
+	if err := cfg.loadTransports(); err != nil {
+		return nil, err
+	}
+	if err := cfg.loadBroker(); err != nil {
 		return nil, err
 	}
 	return cfg, nil
 }
 
-func (c *Config) loadPositions() error {
+func (c *Config) loadWorkers() error {
 	for _, variable := range []struct {
 		name   string
 		value  int
@@ -104,6 +122,7 @@ func (c *Config) loadPositions() error {
 	}{
 		{"POSITION_WORKERS", 4, &c.PositionWorkers},
 		{"POSITION_QUEUE_SIZE", 100, &c.PositionQueueSize},
+		{"CONSUMER_WORKERS", 4, &c.ConsumerWorkers},
 	} {
 		*variable.target = variable.value
 		if os.Getenv(variable.name) != "" {
@@ -117,16 +136,74 @@ func (c *Config) loadPositions() error {
 			*variable.target = int(value)
 		}
 	}
-	endpoint, err := requiredEnv("PUSH_HTTP_URL")
+	return nil
+}
+
+func (c *Config) loadTransports() error {
+	c.GRPCAddr = os.Getenv("GRPC_ADDR")
+	if c.GRPCAddr == "" {
+		c.GRPCAddr = ":9091"
+	}
+	if !validAddress(c.GRPCAddr) {
+		return fmt.Errorf("GRPC_ADDR must be a host:port address with a port between 1 and 65535")
+	}
+	pushAddr, err := requiredEnv("PUSH_GRPC_ADDR")
 	if err != nil {
 		return err
 	}
-	parsed, err := url.Parse(endpoint)
-	if err != nil || parsed.Hostname() == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
-		return fmt.Errorf("PUSH_HTTP_URL must be an http(s) URL")
+	if !validRemoteAddress(pushAddr) {
+		return fmt.Errorf("PUSH_GRPC_ADDR must be a host:port address with a port between 1 and 65535")
 	}
-	c.PushHTTPURL = parsed
+	c.PushGRPCAddr = pushAddr
 	return nil
+}
+
+func (c *Config) loadBroker() error {
+	brokers, err := requiredEnv("BROKER_BROKERS")
+	if err != nil {
+		return err
+	}
+	for broker := range strings.SplitSeq(brokers, ",") {
+		broker = strings.TrimSpace(broker)
+		if !validRemoteAddress(broker) {
+			return fmt.Errorf("BROKER_BROKERS must contain comma-separated host:port addresses")
+		}
+		c.BrokerBrokers = append(c.BrokerBrokers, broker)
+	}
+	if override := os.Getenv("BROKER_DIAL_OVERRIDE"); override != "" {
+		from, to, ok := strings.Cut(override, "=")
+		if !ok || strings.Contains(to, "=") || !validRemoteAddress(from) || !validRemoteAddress(to) {
+			return fmt.Errorf("BROKER_DIAL_OVERRIDE must be advertised-host:port=reachable-host:port")
+		}
+		c.BrokerDialFrom, c.BrokerDialTo = from, to
+	}
+	c.TripEventsTopic = envDefault("TRIP_EVENTS_TOPIC", "trip.events.v1")
+	c.TripCommandsTopic = envDefault("TRIP_COMMANDS_TOPIC", "trip.commands.v1")
+	c.TripCommandsDLQTopic = envDefault("TRIP_COMMANDS_DLQ_TOPIC", "trip.commands.v1.dlq")
+	c.ConsumerGroup = envDefault("CONSUMER_GROUP", "trip-service")
+	if c.TripEventsTopic == c.TripCommandsTopic || c.TripEventsTopic == c.TripCommandsDLQTopic ||
+		c.TripCommandsTopic == c.TripCommandsDLQTopic {
+		return fmt.Errorf("configure distinct Kafka topics for events, commands and DLQ")
+	}
+	return nil
+}
+
+func envDefault(name, fallback string) string {
+	if value := os.Getenv(name); value != "" {
+		return value
+	}
+	return fallback
+}
+
+func validAddress(addr string) bool {
+	_, port, splitErr := net.SplitHostPort(addr)
+	number, parseErr := strconv.ParseUint(port, 10, 16)
+	return splitErr == nil && parseErr == nil && number > 0
+}
+
+func validRemoteAddress(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	return err == nil && host != "" && validAddress(addr)
 }
 
 func (c *Config) validate() error {
@@ -175,9 +252,7 @@ func httpAddr() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	_, port, splitErr := net.SplitHostPort(addr)
-	number, parseErr := strconv.ParseUint(port, 10, 16)
-	if splitErr != nil || parseErr != nil || number == 0 {
+	if !validAddress(addr) {
 		return "", fmt.Errorf("HTTP_ADDR must be a host:port address with a port between 1 and 65535")
 	}
 	return addr, nil
