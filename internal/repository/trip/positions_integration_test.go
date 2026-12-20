@@ -12,7 +12,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/metric/noop"
 
+	"github.com/olgapark/avito-labs/internal/infra/cache"
 	"github.com/olgapark/avito-labs/internal/infra/postgres/transaction"
 	"github.com/olgapark/avito-labs/internal/model"
 	triprepo "github.com/olgapark/avito-labs/internal/repository/trip"
@@ -92,15 +94,29 @@ func TestRepository_SavePositionAtomically(t *testing.T) {
 			ctx := t.Context()
 			active := newActiveTrip(t, pool)
 			require.NoError(t, repo.Save(ctx, active))
+			tripCache, err := cache.New(cache.Config{TTL: time.Minute, MaxEntries: 1, Shards: 1},
+				repo, now, noop.NewMeterProvider().Meter("integration"))
+			require.NoError(t, err)
+			cached, err := tripCache.Fetch(ctx, active.ID)
+			require.NoError(t, err)
+			require.Nil(t, cached.LastPositionAt)
 			positionRepo := positionUpdateRepository{Repository: repo, err: tt.updateErr}
-			usecase := positions.New(positionRepo, tx, positionObserver{}, positionObserver{}, now)
+			usecase := positions.New(positionRepo, tx, positionObserver{}, positionObserver{}, now, tripCache.Invalidate)
 
-			_, err := usecase.Save(ctx, active.ID, input)
+			_, err = usecase.Save(ctx, active.ID, input)
 
 			require.ErrorIs(t, err, tt.updateErr)
+			if tt.updateErr == nil {
+				assert.Zero(t, tripCache.Size())
+			} else {
+				assert.EqualValues(t, 1, tripCache.Size())
+			}
 			stored, err := repo.Fetch(ctx, active.ID)
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantLastPositionAt, stored.LastPositionAt)
+			cached, err = tripCache.Fetch(ctx, active.ID)
+			require.NoError(t, err)
+			assert.Equal(t, stored.LastPositionAt, cached.LastPositionAt)
 			points, err := repo.ListPositions(ctx, active.ID)
 			require.NoError(t, err)
 			assert.Len(t, points, tt.wantPositions)

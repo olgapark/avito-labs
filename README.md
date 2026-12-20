@@ -108,9 +108,53 @@ grpcurl -plaintext -d '{"service":"tripgo.trip.v1.TripService"}' \
 | `POSITION_WORKERS` | `4` | Количество воркеров |
 | `POSITION_QUEUE_SIZE` | `100` | Ёмкость очереди |
 | `PUSH_GRPC_ADDR` | Из `.env`, который создаёт `tripgoctl` | Адрес gRPC-сервера Push Service |
-| `PUSH_REQUEST_TIMEOUT` | `1s` | Таймаут вызова `SendPush` |
+| `PUSH_REQUEST_TIMEOUT` | `1s` | Общий бюджет задачи воркера, включая все попытки `SendPush` и паузы между ними |
 | `DATABASE_QUERY_TIMEOUT` | Задаётся в `.env` | Таймаут запроса к PostgreSQL |
 | `SHUTDOWN_TIMEOUT` | Задаётся в `.env` | Общий бюджет остановки сервиса |  
+
+## Устойчивость
+
+| Переменная | По умолчанию | Назначение |
+| --- | --- | --- |
+| `PUSH_RETRY_MAX_ATTEMPTS` | `3` | Максимум попыток, включая первую |
+| `PUSH_ATTEMPT_TIMEOUT` | `200ms` | Таймаут одного вызова `SendPush` в пределах общего бюджета `PUSH_REQUEST_TIMEOUT` |
+| `PUSH_BACKOFF_INITIAL` | `100ms` | Начальная пауза |
+| `PUSH_BACKOFF_MAX` | `2s` | Верхняя граница паузы backoff |
+| `PUSH_BACKOFF_MULTIPLIER` | `2.0` | Множитель роста паузы |
+| `PUSH_BACKOFF_JITTER` | `0.2` | Доля случайного отклонения |
+| `PUSH_RATE_LIMIT_RPS` | `20` | Скорость пополнения токенов в секунду |
+| `PUSH_RATE_LIMIT_BURST` | `40` | Максимальный запас токенов |
+
+Push Service вызывается повторно при `UNAVAILABLE`, `DEADLINE_EXCEEDED` и
+`RESOURCE_EXHAUSTED`. При `RESOURCE_EXHAUSTED` метаданные `retry-after`
+задают паузу, если содержат корректное значение. В остальных случаях
+используется экспоненциальная задержка со случайным отклонением. Если пауза
+исчерпает оставшийся бюджет, задача завершается сразу. `INVALID_ARGUMENT`,
+отмена контекста и остальные постоянные ошибки завершают вызов.
+
+Для публикации в Kafka действуют те же настройки backoff и числа попыток.
+Повторяются временные ошибки брокера и сети, включая таймауты. Постоянные
+ошибки вроде отказа в доступе возвращаются сразу. Общий бюджет публикации
+задаёт `BROKER_REQUEST_TIMEOUT`.
+
+Все воркеры делят один token bucket. Каждая попытка обращения к Push Service
+тратит токен. Если токены закончились, задача сразу завершается с ошибкой и
+освобождает воркер. Если координата всё ещё нужна, сканер снова подберёт поездку
+на следующем тике.
+
+## Вариант B. Кеш поездок
+
+| Переменная | По умолчанию | Назначение |
+| --- | --- | --- |
+| `CACHE_TTL` | `30s` | Время жизни записи с момента загрузки |
+| `CACHE_MAX_ENTRIES` | `10000` | Максимум записей во всех шардах |
+| `CACHE_SHARDS` | `16` | Число шардов, не больше `CACHE_MAX_ENTRIES` |
+
+Долю попаданий можно смотреть по `tripgo.cache.requests{result}` (`hit`, `miss`).
+`tripgo.cache.size` показывает число записей, а `tripgo.cache.evictions{reason}`
+считает удаления по причинам `capacity`, `expired` и `invalidated`.
+Записи инвалидируются после фиксации транзакции создания поездки, сохранения
+координаты или завершения поездки.
 
 ## Запуск
 
@@ -133,7 +177,7 @@ make migrate-status
 make run
 ```
 
-Для Docker Compose сначала поднимите окружение лабораторной работы 4 через
+Для Docker Compose сначала поднимите окружение лабораторной работы 5 через
 `tripgoctl`. Compose подключает приложение к сети `kind` и применяет миграции
 к отдельной PostgreSQL в сервисе `postgres`.
 
@@ -144,8 +188,8 @@ curl -f http://localhost:8080/ready
 ```
 
 В Compose Kafka-клиент подключается к Redpanda по
-`tripgo-local-control-plane:30402`. Тот же адрес используется, когда брокер
-возвращает `localhost:24092` в Kafka-метаданных. Для другого брокера задайте
+`tripgo-local-control-plane:30502`. Тот же адрес используется, когда брокер
+возвращает `localhost:25092` в Kafka-метаданных. Для другого брокера задайте
 `DOCKER_BROKER_BROKERS` и оставьте `DOCKER_BROKER_DIAL_OVERRIDE` пустой, если
 адреса из метаданных доступны из контейнера.
 
@@ -169,9 +213,9 @@ make lint
 - HTTP_PORT - порт хоста для публикации сервера через Docker Compose  
 - `GRPC_ADDR` — адрес gRPC-сервера при запуске на хосте, по умолчанию `:9091`
 - `GRPC_PORT` — порт хоста для gRPC в Docker Compose, по умолчанию `9091`
-- `DOCKER_PUSH_GRPC_ADDR` — адрес Push Service для Compose, по умолчанию `tripgo-local-control-plane:30409`
+- `DOCKER_PUSH_GRPC_ADDR` — адрес Push Service для Compose, по умолчанию `tripgo-local-control-plane:30509`
 - `BROKER_BROKERS` — адреса Kafka через запятую для запуска на хосте, задаются в `.env`
-- `DOCKER_BROKER_BROKERS` — начальные адреса Kafka для Compose, по умолчанию `tripgo-local-control-plane:30402`
+- `DOCKER_BROKER_BROKERS` — начальные адреса Kafka для Compose, по умолчанию `tripgo-local-control-plane:30502`
 - `BROKER_DIAL_OVERRIDE` — необязательная подмена одного адреса Kafka в формате `исходный:порт=доступный:порт`. В Compose задаётся через `DOCKER_BROKER_DIAL_OVERRIDE`
 - `BROKER_REQUEST_TIMEOUT` — таймаут публикации и запросов consumer к брокеру, по умолчанию `3s`
 - `TRIP_EVENTS_TOPIC`, `TRIP_COMMANDS_TOPIC`, `TRIP_COMMANDS_DLQ_TOPIC` — имена топиков

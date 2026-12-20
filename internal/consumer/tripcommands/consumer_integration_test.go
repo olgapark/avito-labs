@@ -22,6 +22,7 @@ import (
 	"github.com/olgapark/avito-labs/internal/consumer/tripcommands"
 	"github.com/olgapark/avito-labs/internal/infra/kafka"
 	"github.com/olgapark/avito-labs/internal/infra/postgres/transaction"
+	"github.com/olgapark/avito-labs/internal/infra/retry"
 	"github.com/olgapark/avito-labs/internal/infra/telemetry"
 	triprepo "github.com/olgapark/avito-labs/internal/repository/trip"
 	"github.com/olgapark/avito-labs/internal/usecase/trip/create"
@@ -110,8 +111,9 @@ func startConsumer(t *testing.T, ctx context.Context, pool *pgxpool.Pool, broker
 	tx := transaction.New(pool, requestTimeout)
 	metrics, err := telemetry.NewTripMetrics(meter, repo)
 	require.NoError(t, err)
-	createTrip := create.New(repo, tx, logger, metrics, time.Now, uuid.New)
-	producer, err := kafka.NewProducer(broker, requestTimeout, tracer, meter)
+	createTrip := create.New(repo, tx, logger, metrics, time.Now, uuid.New, func(context.Context, uuid.UUID) {})
+	retrier := retry.New(retry.Config{MaxAttempts: 1}, logger)
+	producer, err := kafka.NewProducer(broker, requestTimeout, retrier, tracer, meter)
 	require.NoError(t, err)
 	handler, err := tripcommands.New(create.NewCommand(createTrip, repo), producer, dlq, logger, meter)
 	require.NoError(t, err)

@@ -83,22 +83,34 @@ func TestUsecase_Execute(t *testing.T) {
 			txCtx, cancel := context.WithCancel(ctx)
 			t.Cleanup(cancel)
 			tt.setup(repo, txCtx)
+			committed := false
 			tx.EXPECT().Do(ctx, gomock.Any()).DoAndReturn(func(_ context.Context, fn func(context.Context) error) error {
 				if err := fn(txCtx); err != nil {
 					return err
 				}
+				committed = tt.commitErr == nil
 				return tt.commitErr
 			})
 			if tt.wantEvent {
 				metrics.EXPECT().Created(ctx)
 				logger.EXPECT().InfoContext(ctx, gomock.Any(), "trip_id", tripID)
 			}
-			usecase := create.New(repo, tx, logger, metrics, func() time.Time { return now }, func() uuid.UUID { return tripID })
+			var invalidated []uuid.UUID
+			usecase := create.New(repo, tx, logger, metrics, func() time.Time { return now }, func() uuid.UUID { return tripID },
+				func(_ context.Context, id uuid.UUID) {
+					assert.True(t, committed)
+					invalidated = append(invalidated, id)
+				})
 
 			got, err := usecase.Execute(ctx, input)
 
 			tt.wantErr(t, err)
 			assert.Equal(t, tt.wantRes, got)
+			if tt.wantEvent {
+				assert.Equal(t, []uuid.UUID{tripID}, invalidated)
+			} else {
+				assert.Empty(t, invalidated)
+			}
 		})
 	}
 }

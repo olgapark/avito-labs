@@ -12,15 +12,16 @@ import (
 )
 
 type Usecase struct {
-	repo     tripRepository
-	tx       txManager
-	requests positionRequests
-	metrics  metrics
-	now      func() time.Time
+	repo       tripRepository
+	tx         txManager
+	requests   positionRequests
+	metrics    metrics
+	now        func() time.Time
+	invalidate func(context.Context, uuid.UUID)
 }
 
-func New(repo tripRepository, tx txManager, requests positionRequests, metrics metrics, now func() time.Time) *Usecase {
-	return &Usecase{repo: repo, tx: tx, requests: requests, metrics: metrics, now: now}
+func New(repo tripRepository, tx txManager, requests positionRequests, metrics metrics, now func() time.Time, invalidate func(context.Context, uuid.UUID)) *Usecase {
+	return &Usecase{repo: repo, tx: tx, requests: requests, metrics: metrics, now: now, invalidate: invalidate}
 }
 
 func (u *Usecase) Save(ctx context.Context, id uuid.UUID, input model.PositionData) (model.Position, error) {
@@ -45,6 +46,7 @@ func (u *Usecase) Save(ctx context.Context, id uuid.UUID, input model.PositionDa
 	if err != nil {
 		return model.Position{}, fmt.Errorf("save position transaction: %w", err)
 	}
+	u.invalidate(ctx, id)
 	u.requests.Cancel(ctx, id)
 	u.metrics.Saved(ctx)
 	return saved, nil

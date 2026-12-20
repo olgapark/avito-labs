@@ -34,6 +34,17 @@ type Config struct {
 	GRPCAddr                string
 	PushGRPCAddr            string
 	PushRequestTimeout      time.Duration
+	PushAttemptTimeout      time.Duration
+	PushRetryMaxAttempts    int
+	PushBackoffInitial      time.Duration
+	PushBackoffMax          time.Duration
+	PushBackoffMultiplier   float64
+	PushBackoffJitter       float64
+	PushRateLimitRPS        float64
+	PushRateLimitBurst      int
+	CacheTTL                time.Duration
+	CacheMaxEntries         int
+	CacheShards             int
 	BrokerBrokers           []string
 	BrokerDialFrom          string
 	BrokerDialTo            string
@@ -83,7 +94,11 @@ func Load() (*Config, error) {
 		{"POSITION_CHECK_INTERVAL", 30 * time.Second, &cfg.PositionCheckInterval},
 		{"POSITION_STALE_AFTER", time.Minute, &cfg.PositionStaleAfter},
 		{"PUSH_REQUEST_TIMEOUT", time.Second, &cfg.PushRequestTimeout},
+		{"PUSH_ATTEMPT_TIMEOUT", 200 * time.Millisecond, &cfg.PushAttemptTimeout},
+		{"PUSH_BACKOFF_INITIAL", 100 * time.Millisecond, &cfg.PushBackoffInitial},
+		{"PUSH_BACKOFF_MAX", 2 * time.Second, &cfg.PushBackoffMax},
 		{"BROKER_REQUEST_TIMEOUT", 3 * time.Second, &cfg.BrokerRequestTimeout},
+		{"CACHE_TTL", 30 * time.Second, &cfg.CacheTTL},
 	} {
 		value, err := durationEnv(variable.name, variable.fallback)
 		if err != nil {
@@ -109,6 +124,9 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 	if err := cfg.loadBroker(); err != nil {
+		return nil, err
+	}
+	if err := cfg.loadResilience(); err != nil {
 		return nil, err
 	}
 	return cfg, nil

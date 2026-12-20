@@ -12,16 +12,17 @@ import (
 )
 
 type Usecase struct {
-	repo    tripRepository
-	tx      txManager
-	logger  logger
-	metrics metrics
-	now     func() time.Time
-	newID   func() uuid.UUID
+	repo       tripRepository
+	tx         txManager
+	logger     logger
+	metrics    metrics
+	now        func() time.Time
+	newID      func() uuid.UUID
+	invalidate func(context.Context, uuid.UUID)
 }
 
-func New(repo tripRepository, tx txManager, logger logger, metrics metrics, now func() time.Time, newID func() uuid.UUID) *Usecase {
-	return &Usecase{repo: repo, tx: tx, logger: logger, metrics: metrics, now: now, newID: newID}
+func New(repo tripRepository, tx txManager, logger logger, metrics metrics, now func() time.Time, newID func() uuid.UUID, invalidate func(context.Context, uuid.UUID)) *Usecase {
+	return &Usecase{repo: repo, tx: tx, logger: logger, metrics: metrics, now: now, newID: newID, invalidate: invalidate}
 }
 
 func (u *Usecase) Execute(ctx context.Context, input model.CreateTrip) (model.Trip, error) {
@@ -50,6 +51,7 @@ func (u *Usecase) save(ctx context.Context, created model.Trip) error {
 }
 
 func (u *Usecase) recordCreated(ctx context.Context, created model.Trip) {
+	u.invalidate(ctx, created.ID)
 	u.metrics.Created(ctx)
 	u.logger.InfoContext(ctx, "trip created", "trip_id", created.ID)
 }

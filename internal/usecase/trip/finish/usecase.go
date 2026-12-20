@@ -11,15 +11,16 @@ import (
 )
 
 type Usecase struct {
-	repo    tripRepository
-	tx      txManager
-	logger  logger
-	metrics metrics
-	now     func() time.Time
+	repo       tripRepository
+	tx         txManager
+	logger     logger
+	metrics    metrics
+	now        func() time.Time
+	invalidate func(context.Context, uuid.UUID)
 }
 
-func New(repo tripRepository, tx txManager, logger logger, metrics metrics, now func() time.Time) *Usecase {
-	return &Usecase{repo: repo, tx: tx, logger: logger, metrics: metrics, now: now}
+func New(repo tripRepository, tx txManager, logger logger, metrics metrics, now func() time.Time, invalidate func(context.Context, uuid.UUID)) *Usecase {
+	return &Usecase{repo: repo, tx: tx, logger: logger, metrics: metrics, now: now, invalidate: invalidate}
 }
 
 func (u *Usecase) Execute(ctx context.Context, id uuid.UUID) (model.Trip, error) {
@@ -45,6 +46,7 @@ func (u *Usecase) Execute(ctx context.Context, id uuid.UUID) (model.Trip, error)
 	if err != nil {
 		return model.Trip{}, fmt.Errorf("finish trip transaction: %w", err)
 	}
+	u.invalidate(ctx, id)
 	u.metrics.Completed(ctx)
 	u.logger.InfoContext(ctx, "trip completed", "trip_id", result.ID)
 	return result, nil

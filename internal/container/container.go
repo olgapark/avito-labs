@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -34,9 +35,12 @@ import (
 	finishhandler "github.com/olgapark/avito-labs/internal/http/trip/finish"
 	gethandler "github.com/olgapark/avito-labs/internal/http/trip/get"
 	positionhandler "github.com/olgapark/avito-labs/internal/http/trip/positions"
+	"github.com/olgapark/avito-labs/internal/infra/cache"
 	"github.com/olgapark/avito-labs/internal/infra/kafka"
 	"github.com/olgapark/avito-labs/internal/infra/postgres"
 	"github.com/olgapark/avito-labs/internal/infra/postgres/transaction"
+	"github.com/olgapark/avito-labs/internal/infra/ratelimit"
+	"github.com/olgapark/avito-labs/internal/infra/retry"
 	"github.com/olgapark/avito-labs/internal/infra/telemetry"
 	"github.com/olgapark/avito-labs/internal/repository/trip"
 	"github.com/olgapark/avito-labs/internal/usecase/trip/create"
@@ -47,18 +51,18 @@ import (
 )
 
 type Container struct {
-	Server       *http.Server
-	GRPC         *grpc.Server
-	grpcHealth   *grpchealth.Server
-	Logger       logger
-	pool         *pgxpool.Pool
-	telemetry    *telemetry.Providers
-	positions    *positions.Pool
-	push         *push.Client
-	broker       *kgo.Client
-	lag          metric.Registration
-	stopConsumer context.CancelFunc
-	consumerDone chan struct{}
+	Server         *http.Server
+	GRPC           *grpc.Server
+	grpcHealth     *grpchealth.Server
+	Logger         logger
+	pool           *pgxpool.Pool
+	telemetry      *telemetry.Providers
+	positions      *positions.Pool
+	push           *push.Client
+	broker         *kgo.Client
+	lag            metric.Registration
+	stopBackground context.CancelFunc
+	backgroundDone chan struct{}
 }
 
 func New(ctx context.Context, cfg *config.Config) (_ *Container, resultErr error) {
@@ -67,7 +71,7 @@ func New(ctx context.Context, cfg *config.Config) (_ *Container, resultErr error
 		return nil, fmt.Errorf("parse log level: %w", err)
 	}
 	logger := telemetry.NewLogger(os.Stdout, level, cfg.OTELServiceName)
-	providers, err := telemetry.New(ctx, cfg, "lab4")
+	providers, err := telemetry.New(ctx, cfg, "lab5")
 	if err != nil {
 		return nil, err
 	}
@@ -111,7 +115,12 @@ func New(ctx context.Context, cfg *config.Config) (_ *Container, resultErr error
 	if err != nil {
 		return nil, err
 	}
-	pushClient, err := push.New(cfg.PushGRPCAddr, cfg.PushRequestTimeout, providers.Traces, meter)
+	retrier := retry.New(retry.Config{
+		MaxAttempts: cfg.PushRetryMaxAttempts, Initial: cfg.PushBackoffInitial, Max: cfg.PushBackoffMax,
+		Multiplier: cfg.PushBackoffMultiplier, Jitter: cfg.PushBackoffJitter,
+	}, logger)
+	limiter := ratelimit.New(cfg.PushRateLimitRPS, cfg.PushRateLimitBurst, time.Now)
+	pushClient, err := push.New(cfg.PushGRPCAddr, cfg.PushRequestTimeout, cfg.PushAttemptTimeout, retrier, limiter, providers.Traces, meter)
 	if err != nil {
 		return nil, err
 	}
@@ -127,6 +136,7 @@ func New(ctx context.Context, cfg *config.Config) (_ *Container, resultErr error
 	producerOptions := []kgo.Opt{
 		kgo.SeedBrokers(cfg.BrokerBrokers...),
 		kgo.AllowIdempotentProduceCancellation(),
+		kgo.RecordRetries(0),
 		kgo.RecordDeliveryTimeout(cfg.BrokerRequestTimeout),
 		kgo.ProduceRequestTimeout(cfg.BrokerRequestTimeout),
 	}
@@ -140,7 +150,7 @@ func New(ctx context.Context, cfg *config.Config) (_ *Container, resultErr error
 		}
 	}()
 	kafkaTracer := providers.Traces.Tracer("trip-service/kafka")
-	producer, err := kafka.NewProducer(broker, cfg.BrokerRequestTimeout, kafkaTracer, meter)
+	producer, err := kafka.NewProducer(broker, cfg.BrokerRequestTimeout, retrier, kafkaTracer, meter)
 	if err != nil {
 		return nil, err
 	}
@@ -155,10 +165,14 @@ func New(ctx context.Context, cfg *config.Config) (_ *Container, resultErr error
 	if err := telemetry.ObservePositionPool(meter, positionPool); err != nil {
 		return nil, err
 	}
-	createTrip := create.New(repo, tx, logger, metrics, time.Now, uuid.New)
-	getTrip := get.New(repo)
-	finishTrip := finish.PublishOnFinish(finish.New(repo, tx, logger, metrics, time.Now), events)
-	positionsUC := positionusecase.New(repo, tx, positionPool, positionMetrics, time.Now)
+	tripCache, err := cache.New(cache.Config{TTL: cfg.CacheTTL, MaxEntries: cfg.CacheMaxEntries, Shards: cfg.CacheShards}, repo, time.Now, meter)
+	if err != nil {
+		return nil, err
+	}
+	createTrip := create.New(repo, tx, logger, metrics, time.Now, uuid.New, tripCache.Invalidate)
+	getTrip := get.New(tripCache)
+	finishTrip := finish.PublishOnFinish(finish.New(repo, tx, logger, metrics, time.Now, tripCache.Invalidate), events)
+	positionsUC := positionusecase.New(repo, tx, positionPool, positionMetrics, time.Now, tripCache.Invalidate)
 	tripPositions := positionhandler.New(positionsUC)
 	healthHandler := health.New(pool, cfg.DatabaseQueryTimeout)
 	router := chi.NewRouter()
@@ -211,18 +225,21 @@ func New(ctx context.Context, cfg *config.Config) (_ *Container, resultErr error
 	if err != nil {
 		return nil, errors.Join(err, lag.Unregister())
 	}
-	consumerCtx, stopConsumer := context.WithCancel(context.WithoutCancel(ctx))
-	consumerDone := make(chan struct{})
+	backgroundCtx, stopBackground := context.WithCancel(context.WithoutCancel(ctx))
+	backgroundDone := make(chan struct{})
 	go func() {
-		defer close(consumerDone)
-		consumer.Run(consumerCtx)
+		defer close(backgroundDone)
+		var workers sync.WaitGroup
+		workers.Go(func() { consumer.Run(backgroundCtx) })
+		tripCache.Run(backgroundCtx)
+		workers.Wait()
 	}()
 
 	positionPool.Start(context.WithoutCancel(ctx), positions.NewTicker(cfg.PositionCheckInterval))
 	return &Container{
 		Server: server, GRPC: grpcServer, grpcHealth: grpcHealth, Logger: logger,
 		pool: pool, telemetry: providers, positions: positionPool, push: pushClient,
-		broker: broker, lag: lag, stopConsumer: stopConsumer, consumerDone: consumerDone,
+		broker: broker, lag: lag, stopBackground: stopBackground, backgroundDone: backgroundDone,
 	}, nil
 }
 
@@ -245,10 +262,10 @@ func (c *Container) Shutdown(ctx context.Context) error {
 		serverErr = errors.Join(serverErr, ctx.Err())
 	}
 
-	c.stopConsumer()
+	c.stopBackground()
 	workerErr := c.positions.Shutdown(ctx)
 	select {
-	case <-c.consumerDone:
+	case <-c.backgroundDone:
 	case <-ctx.Done():
 	}
 	if err := errors.Join(workerErr, ctx.Err()); err != nil {
